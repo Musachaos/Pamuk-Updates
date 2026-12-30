@@ -1,0 +1,79 @@
+name: Publish verified update manifest
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag, e.g. v1.0.12
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: pamuk-public-update-manifest
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Musachaos/Pamuk-Updates'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Verify the published APK and prepare its manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api "repos/Musachaos/Pamuk-Updates/releases/tags/$TAG" > "$RUNNER_TEMP/pamuk-release.json"
+          url="https://github.com/Musachaos/Pamuk-Updates/releases/download/$TAG/app-release.apk"
+          curl --fail --location --proto '=https' --proto-redir '=https' --max-time 180 -o "$RUNNER_TEMP/pamuk-release.apk" "$url"
+          tool_dir="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$tool_dir/apksigner" verify --print-certs "$RUNNER_TEMP/pamuk-release.apk" > "$RUNNER_TEMP/pamuk-signers.txt"
+          "$tool_dir/aapt" dump badging "$RUNNER_TEMP/pamuk-release.apk" > "$RUNNER_TEMP/pamuk-badging.txt"
+          python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+          d = Path(os.environ['RUNNER_TEMP'])
+          tag = os.environ['TAG']
+          release = json.loads((d/'pamuk-release.json').read_text())
+          assert release['tag_name'] == tag and release['draft'] is False and release['prerelease'] is False and release['published_at']
+          assets = [a for a in release['assets'] if a['name'] == 'app-release.apk']
+          assert len(assets) == 1
+          asset = assets[0]
+          url = f'https://github.com/Musachaos/Pamuk-Updates/releases/download/{tag}/app-release.apk'
+          assert asset['browser_download_url'] == url and asset['state'] == 'uploaded'
+          apk = d/'pamuk-release.apk'
+          assert apk.stat().st_size == asset['size'] and asset['size'] > 0
+          with apk.open('rb') as f:
+              sha = hashlib.file_digest(f, 'sha256').hexdigest()
+          assert asset['digest'] == 'sha256:' + sha
+          signers = re.findall(r'^Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$', (d/'pamuk-signers.txt').read_text(), re.M)
+          assert [s.lower() for s in signers] == ['a52c9e2e9923ebd4098f05358e50a497ba99d876e0447dd24883080b7072c0b1']
+          m = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'", (d/'pamuk-badging.txt').read_text(), re.M)
+          assert m and m[1] == 'com.pamuk.app' and m[3] == tag[1:]
+          code = int(m[2])
+          assert 11 < code <= 2100000000
+          data = {'schemaVersion':1,'versionCode':code,'versionName':m[3],'downloadUrl':url,'sha256':sha}
+          p = Path('update.json')
+          if p.exists():
+              old = json.loads(p.read_text())
+              assert type(old['versionCode']) is int
+              assert old['versionCode'] < code or old == data, 'Older/conflicting release'
+          p.write_text(json.dumps(data, indent=2)+'\n')
+          PY
+      - name: Publish verified manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add update.json
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Publish verified Pamuk update manifest'
+          git push origin HEAD:main
